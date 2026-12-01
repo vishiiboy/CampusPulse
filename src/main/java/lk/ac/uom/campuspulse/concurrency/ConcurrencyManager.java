@@ -1,5 +1,6 @@
 package lk.ac.uom.campuspulse.concurrency;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
@@ -22,6 +23,16 @@ import java.util.concurrent.atomic.AtomicLong;
  * under heavy client loads. It offers thread-safe task metrics, custom worker
  * thread naming, task submission for both {@link Runnable} and {@link Callable},
  * meaningful rejection handling, and a two-phase graceful shutdown routine.
+ * <p>
+ * <b>Metric Semantics:</b>
+ * <ul>
+ *   <li>{@code submittedTasks}: Total tasks accepted by the pool/queue (excludes rejected submissions).</li>
+ *   <li>{@code completedTasks}: Accepted tasks that finished normally without throwing an exception.</li>
+ *   <li>{@code failedTasks}: Accepted tasks that threw an uncaught exception during execution.</li>
+ *   <li>{@code rejectedTasks}: Submissions refused because the bounded queue was full or the pool was shut down.</li>
+ *   <li>{@code cancelledTasks}: Queued tasks drained and cancelled during forced shutdown ({@code shutdownNow}).</li>
+ *   <li>{@code activeTasks}: Accepted tasks currently executing on worker threads.</li>
+ * </ul>
  */
 public class ConcurrencyManager {
 
@@ -38,6 +49,8 @@ public class ConcurrencyManager {
     private final AtomicLong submittedTasks = new AtomicLong(0);
     private final AtomicLong completedTasks = new AtomicLong(0);
     private final AtomicLong failedTasks = new AtomicLong(0);
+    private final AtomicLong rejectedTasks = new AtomicLong(0);
+    private final AtomicLong cancelledTasks = new AtomicLong(0);
     private final AtomicLong activeTasks = new AtomicLong(0);
 
     /**
@@ -92,6 +105,9 @@ public class ConcurrencyManager {
 
     /**
      * Submits a fire-and-forget {@link Runnable} task for asynchronous execution.
+     * <p>
+     * Runtime exceptions thrown by the task are caught, counted under {@code failedTasks},
+     * and logged so the worker thread remains healthy for subsequent tasks.
      *
      * @param task the runnable task to execute
      * @throws NullPointerException       if task is null
@@ -112,7 +128,9 @@ public class ConcurrencyManager {
                 failedTasks.incrementAndGet();
                 System.err.printf("[ConcurrencyManager] Worker thread [%s] encountered an unhandled exception: %s%n",
                         Thread.currentThread().getName(), t.getMessage());
-                throw t;
+                if (t instanceof Error err) {
+                    throw err;
+                }
             } finally {
                 activeTasks.decrementAndGet();
             }
@@ -121,7 +139,8 @@ public class ConcurrencyManager {
         try {
             executor.execute(wrappedTask);
         } catch (RejectedExecutionException rex) {
-            failedTasks.incrementAndGet();
+            submittedTasks.decrementAndGet();
+            rejectedTasks.incrementAndGet();
             throw rex;
         }
     }
@@ -159,7 +178,8 @@ public class ConcurrencyManager {
         try {
             return executor.submit(wrappedTask);
         } catch (RejectedExecutionException rex) {
-            failedTasks.incrementAndGet();
+            submittedTasks.decrementAndGet();
+            rejectedTasks.incrementAndGet();
             throw rex;
         }
     }
@@ -178,7 +198,9 @@ public class ConcurrencyManager {
                 executor.getQueue().size(),
                 poolSize,
                 executor.isShutdown(),
-                executor.isTerminated()
+                executor.isTerminated(),
+                rejectedTasks.get(),
+                cancelledTasks.get()
         );
     }
 
@@ -187,33 +209,42 @@ public class ConcurrencyManager {
      * <ol>
      *   <li>Stops accepting new tasks while allowing previously submitted tasks to complete.</li>
      *   <li>Waits up to the specified timeout for tasks to terminate.</li>
-     *   <li>If tasks fail to terminate within the timeout, issues {@code shutdownNow()} to cancel lingering tasks.</li>
+     *   <li>If tasks fail to terminate within the timeout (or if interrupted), issues
+     *       {@code shutdownNow()} and cancels any drained queued {@link Future}s.</li>
      * </ol>
+     * <p>
+     * Repeated calls are safe and idempotent: if already terminated, returns {@code true}
+     * immediately; if shutdown is in progress, waits up to {@code timeout} for termination.
      *
-     * @param timeout the maximum time to wait
-     * @param unit    the time unit of the timeout argument
+     * @param timeout the maximum time to wait (must be >= 0)
+     * @param unit    the time unit of the timeout argument (must not be null)
      * @return {@code true} if this executor terminated, or {@code false} if the timeout elapsed before termination
      */
     public boolean shutdown(long timeout, TimeUnit unit) {
-        if (executor.isShutdown()) {
-            return executor.isTerminated();
+        Objects.requireNonNull(unit, "TimeUnit cannot be null");
+        if (timeout < 0) {
+            throw new IllegalArgumentException("Shutdown timeout must not be negative: " + timeout);
+        }
+        if (executor.isTerminated()) {
+            return true;
         }
 
-        executor.shutdown(); // Reject new tasks, drain queued tasks
+        executor.shutdown(); // Reject new tasks, drain queued tasks (idempotent)
 
         try {
             if (!executor.awaitTermination(timeout, unit)) {
                 System.err.printf("[ConcurrencyManager] Warning: Tasks did not complete within %d %s. Forcing shutdownNow()...%n",
                         timeout, unit);
-                executor.shutdownNow(); // Interrupt running workers
+                cancelDrainedTasks(executor.shutdownNow()); // Interrupt running workers & cancel queued Futures
 
-                if (!executor.awaitTermination(timeout, unit)) {
+                long forceTimeoutNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(250), unit.toNanos(timeout));
+                if (!executor.awaitTermination(forceTimeoutNanos, TimeUnit.NANOSECONDS)) {
                     System.err.println("[ConcurrencyManager] Error: Thread pool failed to terminate completely.");
                 }
             }
         } catch (InterruptedException ie) {
             System.err.println("[ConcurrencyManager] Shutdown interrupted. Issuing immediate shutdownNow()...");
-            executor.shutdownNow();
+            cancelDrainedTasks(executor.shutdownNow());
             Thread.currentThread().interrupt(); // Restore interrupted status
         }
 
@@ -271,9 +302,30 @@ public class ConcurrencyManager {
         return failedTasks.get();
     }
 
+    public long getRejectedTaskCount() {
+        return rejectedTasks.get();
+    }
+
+    public long getCancelledTaskCount() {
+        return cancelledTasks.get();
+    }
+
     private void checkNotShutdown() {
         if (executor.isShutdown()) {
+            rejectedTasks.incrementAndGet();
             throw new RejectedExecutionException("Cannot submit task: ConcurrencyManager has already been shut down.");
+        }
+    }
+
+    /**
+     * Marks drained queued tasks as cancelled so pending Callable Futures do not hang callers.
+     */
+    private void cancelDrainedTasks(List<Runnable> drained) {
+        for (Runnable task : drained) {
+            if (task instanceof Future<?> future) {
+                future.cancel(false);
+            }
+            cancelledTasks.incrementAndGet();
         }
     }
 
@@ -309,8 +361,8 @@ public class ConcurrencyManager {
                     ? "Executor is shut down"
                     : "Queue capacity reached (current queue: " + executor.getQueue().size() + ")";
             throw new RejectedExecutionException(String.format(
-                    "Task rejected by CampusPulse ConcurrencyManager [%s]. Submitted: %d, Completed: %d",
-                    reason, submittedTasks.get(), completedTasks.get()
+                    "Task rejected by CampusPulse ConcurrencyManager [%s]. Accepted: %d, Completed: %d, Rejected: %d",
+                    reason, Math.max(0L, submittedTasks.get() - 1L), completedTasks.get(), rejectedTasks.get() + 1L
             ));
         }
     }
