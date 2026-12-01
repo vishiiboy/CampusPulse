@@ -9,7 +9,7 @@
 
 In CampusPulse, concurrent server workloads arrive from multiple network modules:
 - **TCP staff command sessions (Member 1 — integrated):** `TcpCommandServer` accepts connections and dispatches each `TcpClientHandler` onto `ConcurrencyManager`.
-- **UDP sensor datagrams (Member 2 — pending integration):** `UdpReceiver` can offload packet parsing, validation, and rule checks onto `ConcurrencyManager`.
+- **UDP sensor datagrams (Member 2 — integrated):** `UdpReceiver` runs a dedicated `DatagramSocket` receive loop, captures an immutable payload/sender copy per datagram, and dispatches validation, rule checks, and callbacks onto a dedicated UDP `ConcurrencyManager`.
 - **HTTP status & API endpoints (Member 5 — pending integration):** The HTTP health endpoint (`GET /api/health`) can read live `ConcurrencyMetrics` from `ConcurrencyManager`.
 
 Creating an unbounded thread per connection or datagram (`new Thread(...)`) risks resource exhaustion under concurrent client bursts. The **Concurrency Foundation** uses a fixed-size `ThreadPoolExecutor` backed by a bounded `LinkedBlockingQueue` so concurrency remains predictable and observable.
@@ -110,15 +110,29 @@ boolean shutdownGracefully();                  // Convenience shutdown with 5-se
 `lk.ac.uom.campuspulse.tcp.TcpCommandServer` already accepts `ConcurrencyManager` in its constructor and submits each accepted `Socket` as a `TcpClientHandler` task via `pool.submitTask(handler)`.
 - Verified with real localhost TCP sockets in `ConcurrencyNetworkDemo` (4 simultaneous `StaffClient` instances on a 4-worker pool + 6-client bounded queue burst test).
 
-### 4.2 Member 2 — UDP Networking (**Pending Integration**)
-`lk.ac.uom.campuspulse.udp.UdpReceiver` currently receives and processes valid messages synchronously inside its receive loop. To integrate with Member 4's concurrency engine:
-1. Pass a `ConcurrencyManager` instance into the UDP receiver component.
-2. Copy the received datagram bytes (`Arrays.copyOfRange(packet.getData(), packet.getOffset(), packet.getOffset() + packet.getLength())`) before submitting to `concurrencyManager.submitTask(...)`, because `UdpReceiver` reuses its receive buffer across `socket.receive(...)` calls.
-3. Offload `SensorMessageValidator`, `TemperatureRule` evaluation, and shared state updates onto `cp-worker-*` threads so the `DatagramSocket` receive loop stays free to drain incoming packets.
+### 4.2 Member 2 — UDP Networking (**Implemented & Integrated**)
+`lk.ac.uom.campuspulse.udp.UdpReceiver` integrates with `ConcurrencyManager` using the following architecture:
+
+1. **Dedicated Receive Loop & Immutable Packet Snapshots:**
+   - A single loop thread blocks on `DatagramSocket.receive(packet)` and never runs validation, temperature rule checks, or callbacks inline.
+   - Immediately after `receive()`, `UdpReceiver` creates an independent `byte[]` copy via `Arrays.copyOfRange(packet.getData(), packet.getOffset(), packet.getOffset() + packet.getLength())` and an immutable `sender` string (`ip:port`) before submitting the worker task. The reusable `buffer` and mutable `DatagramPacket` are never shared with worker threads.
+2. **Separate TCP and UDP Pools (Rationale):**
+   - `TcpCommandServer` holds worker threads for the lifetime of interactive staff `Socket` sessions (`HELLO` -> commands -> `QUIT` or idle timeout).
+   - `UdpReceiver` processes short-lived, high-frequency sensor datagrams. Using a separate bounded `ConcurrencyManager` (`DEFAULT_UDP_POOL_SIZE = 4`, `DEFAULT_UDP_QUEUE_CAPACITY = 256` by default, or an externally injected UDP pool) prevents long-lived TCP staff sessions from starving sensor packet ingestion and vice versa.
+3. **Pool Ownership & Lifecycle:**
+   - **Internal pool (`concurrencyManager == null`):** Calling `UdpReceiver.run(port, timeoutMs, handler)` creates a dedicated `ConcurrencyManager` owned by `UdpReceiver`. On exit (including thread interruption), `UdpReceiver` closes the `DatagramSocket`, temporarily clears interrupt status to let `pool.shutdown(5, TimeUnit.SECONDS)` drain queued packets gracefully, and restores the thread's interrupt status.
+   - **Externally injected pool (`concurrencyManager != null`):** Calling `UdpReceiver.run(port, timeoutMs, handler, udpPool)` or `run(..., udpPool, onBoundPort)` leaves pool ownership with the caller. `UdpReceiver` will **not** shut down an injected pool on exit.
+4. **Packet Rejection & Fault Isolation:**
+   - If the bounded UDP queue is full, `ConcurrencyManager.submitTask(...)` throws `RejectedExecutionException`. `UdpReceiver` catches it, logs the rejected packet and sender, and keeps the receive loop active.
+   - Invalid packets (`!SensorMessageValidator.isValid(...)`) are logged and ignored inside the worker task without terminating the receiver or incrementing `failedTasks`.
+   - Exceptions thrown by `validMessageHandler` increment `failedTasks` inside `ConcurrencyManager` while keeping both the worker thread and the receive loop alive.
+5. **Concurrent Callback & Ordering Requirements:**
+   - `validMessageHandler.accept(message)` now executes concurrently on `cp-worker-*` threads rather than sequentially on the receive thread. Callers passing a callback must make it thread-safe and avoid unsynchronized shared mutable state.
+   - UDP does not guarantee packet delivery or arrival/processing order across workers. Downstream consumers storing latest room readings should compare packet sequence/timestamps before overwriting newer values.
 
 ### 4.3 Member 5 — HTTP & Web Services (**Pending Integration**)
 No Java `http` package exists yet in `src/main/java/lk/ac/uom/campuspulse/`. When Member 5 implements the `HttpServer` endpoints:
-1. Inject the shared `ConcurrencyManager` into the HTTP health handler.
+1. Inject the shared TCP and/or UDP `ConcurrencyManager` instances into the HTTP health handler.
 2. Read `ConcurrencyMetrics metrics = concurrencyManager.getMetrics();` on `GET /api/health`.
 3. Map `poolSize`, `activeTasks`, `queuedTasks`, `completedTasks`, `failedTasks`, `rejectedTasks`, and `isShutdown` into the `services.concurrency` section expected by `src/main/resources/web/js/api.js`.
 
@@ -135,23 +149,16 @@ Connects real `StaffClient` TCP sockets to `TcpCommandServer` on `127.0.0.1` (ep
 - **Scenario 2:** 6 concurrent `StaffClient` connections against the 4-worker pool (`Active: 4, Queued: 2`), verifying bounded queuing and clean draining to completion.
 - Clearly distinguishes server pool threads (`cp-worker-*`) from client driver threads (`demo-client-harness-*`).
 
-### 5.3 Dedicated Unit Tests (`ConcurrencyManagerTest`)
-Located at `src/test/java/lk/ac/uom/campuspulse/concurrency/ConcurrencyManagerTest.java` (JUnit Jupiter 5):
-1. `Runnable` execution on `cp-worker-*` threads.
-2. `Callable<T>` execution and bounded `Future.get()` retrieval.
-3. Simultaneous execution across multiple workers using `CountDownLatch`.
-4. Fixed worker pool size enforcement.
-5. Bounded queue capacity enforcement.
-6. `RejectedExecutionException` when queue is full and consistent `rejectedTasks` accounting.
-7. Subsequent `Runnable` and `Callable` execution surviving prior task failures.
-8. Accurate `ConcurrencyMetrics` counts after concurrent success and failure completion.
-9. Graceful shutdown draining queued tasks and supporting safe repeated `shutdown()` calls.
-10. Rejection of new `Runnable` and `Callable` submissions after shutdown.
-11. Forced shutdown (`shutdownNow` fallback) cancelling queued `Callable` `Future`s (`CancellationException`) and terminating cleanly.
-12. Interruption during `shutdown()` triggering `shutdownNow()`, cancelling queued `Future`s, and preserving the calling thread's interrupt status.
-13. Invalid constructor and method arguments (`IllegalArgumentException` / `NullPointerException`).
+### 5.3 `ConcurrencyUdpDemo` (Real UDP Datagram Concurrency Harness)
+Exercises the actual `UdpReceiver` with an injected 4-worker UDP `ConcurrencyManager` on an auto-allocated `127.0.0.1` UDP port (`0`):
+- **Phase 1:** Sends 4 valid `SENSOR|<ROOM>|TEMP|<VALUE>|<SEQ>` datagrams, proves 4 distinct `cp-worker-*` threads process them concurrently using `CountDownLatch`, verifies payload integrity, and snapshots `ConcurrencyMetrics`.
+- **Phase 2:** Sends invalid packets followed by valid packets, proving the receiver survives malformed packets, continues processing subsequent valid datagrams, and preserves caller ownership of the injected pool upon shutdown.
 
-*(Note: New JUnit tests in `ConcurrencyManagerTest` have been written and are ready for manual execution via Maven.)*
+### 5.4 Dedicated Concurrency Unit & Integration Tests
+1. **`ConcurrencyManagerTest`** (`src/test/java/lk/ac/uom/campuspulse/concurrency/ConcurrencyManagerTest.java` — JUnit Jupiter 5):
+   - Covers `Runnable` and `Callable`/`Future` execution, simultaneous concurrency, fixed pool size enforcement, bounded queue enforcement, full-queue `RejectedExecutionException` accounting, survival after task failures, concurrent metrics accuracy, graceful shutdown, post-shutdown rejection, forced `shutdownNow()` cancelling queued `Future`s, interruption during shutdown, and invalid arguments.
+2. **`UdpConcurrencyIntegrationTest`** (`src/test/java/lk/ac/uom/campuspulse/concurrency/UdpConcurrencyIntegrationTest.java` — JUnit Jupiter 5):
+   - Covers concurrent processing of real localhost UDP packets, independent `byte[]` payload copying before receive-buffer reuse, UDP worker pool size enforcement, invalid packet survival, callback exception survival, queue-full rejection survival, internal pool shutdown on interruption, and caller ownership of externally injected pools.
 
 ---
 
@@ -182,12 +189,31 @@ mvn exec:java "-Dexec.mainClass=lk.ac.uom.campuspulse.concurrency.ConcurrencyNet
 java -cp target/classes lk.ac.uom.campuspulse.concurrency.ConcurrencyNetworkDemo
 ```
 
-### Run Dedicated Concurrency Unit Tests
+### Run Real-Network UDP Concurrency Demo (`ConcurrencyUdpDemo`)
+```powershell
+mvn exec:java "-Dexec.mainClass=lk.ac.uom.campuspulse.concurrency.ConcurrencyUdpDemo"
+```
+*(Or using standard JDK tools after compilation:)*
+```powershell
+java -cp target/classes lk.ac.uom.campuspulse.concurrency.ConcurrencyUdpDemo
+```
+
+### Run Dedicated Concurrency Unit & Integration Tests
 ```powershell
 mvn test -Dtest=ConcurrencyManagerTest
+mvn test -Dtest=UdpConcurrencyIntegrationTest
+mvn test -Dtest="ConcurrencyManagerTest,UdpConcurrencyIntegrationTest"
 ```
 
 ### Run Full Project Test Suite
 ```powershell
 mvn test
 ```
+
+---
+
+## 7. Remaining Limitations
+
+- **UDP Delivery & Ordering:** UDP is connectionless and unreliable; packets can be dropped under extreme load or processed out of order across `cp-worker-*` threads. Future shared room-state updates should check sequence numbers/timestamps before overwriting state.
+- **Pending HTTP Module (Member 5):** Live dashboard health reporting (`GET /api/health`) is not yet wired in Java until Member 5 adds the `http` package.
+- **Standalone UDP Test Harness Verification:** `ConcurrencyUdpDemo` and `UdpConcurrencyIntegrationTest` are ready for manual execution via the Maven commands above.
