@@ -3,6 +3,10 @@ package lk.ac.uom.campuspulse.udp;
 
 public class SensorMessageValidator {
 
+    private static final String ROOM_ID_PATTERN = "[A-Z][0-9]{3}";
+    private static final String DECIMAL_PATTERN = "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)";
+    private static final String SEQUENCE_PATTERN = "[0-9]+";
+
     public static boolean isValid(String message) {
 
         if (message == null || message.isBlank()) {
@@ -19,11 +23,16 @@ public class SensorMessageValidator {
             return false;
         }
 
-        if (!fields[1].matches("[A-Z][0-9]{3}")) {
+        if (!fields[1].matches(ROOM_ID_PATTERN)) {
             return false;
         }
 
         if (!fields[2].equals("TEMP")) {
+            return false;
+        }
+
+        if (!fields[3].matches(DECIMAL_PATTERN)
+                || !fields[4].matches(SEQUENCE_PATTERN)) {
             return false;
         }
 
@@ -36,9 +45,9 @@ public class SensorMessageValidator {
                 return false;
             }
 
-            long timestamp = Long.parseLong(fields[4]);
+            long sequence = Long.parseLong(fields[4]);
 
-            if (timestamp <= 0) {
+            if (sequence <= 0) {
                 return false;
             }
 
