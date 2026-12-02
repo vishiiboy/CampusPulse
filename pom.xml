@@ -18,6 +18,7 @@
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
         <maven.compiler.release>17</maven.compiler.release>
+        <exec.mainClass>lk.ac.uom.campuspulse.concurrency.ConcurrencyDemo</exec.mainClass>
     </properties>
 
     <dependencies>
@@ -47,7 +48,7 @@
                 <artifactId>exec-maven-plugin</artifactId>
                 <version>3.1.0</version>
                 <configuration>
-                    <mainClass>lk.ac.uom.campuspulse.concurrency.ConcurrencyDemo</mainClass>
+                    <mainClass>${exec.mainClass}</mainClass>
                 </configuration>
             </plugin>
 
