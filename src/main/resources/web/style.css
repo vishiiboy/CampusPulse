@@ -167,7 +167,7 @@ tbody tr.changed { animation: changed 1.7s ease-out; }
 .ack-state { color: var(--faint); font-size: 13px; white-space: nowrap; }
 .ack-state.pending { color: var(--warn); }
 
-.empty-state { padding: 12px 0; color: var(--soft); font-size: 14px; text-align: left; }
+.empty-state { padding: 12px 0; color: var(--soft); font-size: 14px; font-weight: 400; text-align: left; }
 .prototype-note {
   margin-top: 56px;
   padding-top: 16px;
