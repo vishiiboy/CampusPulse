@@ -21,7 +21,7 @@
   const API_CONFIG = {
     // Flag to switch between Mock and Live HTTP API
     // Default is true so frontend works immediately before Java backend is launched
-    useMockData: true,
+    useMockData: false,
 
     // Base URL for API endpoints.
     // When served by Java HttpServer at port 8080, '' uses the same origin.
@@ -82,8 +82,8 @@
         building: 'General Campus',
         floor: '-',
         temperature: 0.0,
-        occupancy: 0,
-        capacity: 1,
+        occupancy: null,
+        capacity: null,
         humidity: 0,
         status: 'NORMAL',
         lastUpdated: new Date().toISOString(),
@@ -92,15 +92,19 @@
     }
 
     const temp = typeof r.temperature === 'number' ? r.temperature : parseFloat(r.temperature) || 0.0;
-    const occ = typeof r.occupancy === 'number' ? r.occupancy : parseInt(r.occupancy, 10) || 0;
-    const cap = typeof r.capacity === 'number' ? r.capacity : parseInt(r.capacity, 10) || 30;
+    const occ = typeof r.occupancy === 'number' && Number.isFinite(r.occupancy)
+      ? r.occupancy
+      : null;
+    const cap = typeof r.capacity === 'number' && Number.isFinite(r.capacity)
+      ? r.capacity
+      : null;
     
     // Status normalization: NORMAL, WARNING, CRITICAL
     let status = (r.status || '').toUpperCase();
     if (status !== 'NORMAL' && status !== 'WARNING' && status !== 'CRITICAL') {
       if (temp >= 35.0) {
         status = 'CRITICAL';
-      } else if (temp >= 28.0 || (cap > 0 && (occ / cap) >= 0.85)) {
+      } else if (temp >= 28.0 || (cap != null && occ != null && cap > 0 && (occ / cap) >= 0.85)) {
         status = 'WARNING';
       } else {
         status = 'NORMAL';
@@ -108,13 +112,13 @@
     }
 
     return {
-      id: String(r.id || 'RM-' + (index + 1)),
-      name: String(r.name || ('Campus Room ' + (r.id || ''))),
+      id: String(r.id || r.roomId || 'RM-' + (index + 1)),
+      name: String(r.name || ('Campus Room ' + (r.id || r.roomId || ''))),
       building: String(r.building || 'Campus Facility'),
       floor: String(r.floor || 'Ground Floor'),
       temperature: Math.round(temp * 10) / 10,
-      occupancy: Math.max(0, occ),
-      capacity: Math.max(1, cap),
+      occupancy: occ == null ? null : Math.max(0, occ),
+      capacity: cap == null ? null : Math.max(1, cap),
       humidity: typeof r.humidity === 'number' ? r.humidity : (parseInt(r.humidity, 10) || 45),
       status: status,
       lastUpdated: r.lastUpdated || r.timestamp || new Date().toISOString(),

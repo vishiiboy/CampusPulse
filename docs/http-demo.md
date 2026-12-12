@@ -96,6 +96,42 @@ The status code tells the browser how the request went: 200 is success, 400 mean
 
 If you selected a non-default port, use the printed URL in place of port 8080.
 
+## Live UDP + HTTP integration
+
+The integrated entry point uses one `MonitoringState` instance for the UDP
+receiver, multicast alert publisher, and HTTP provider. It does not use
+`MockDataProvider`.
+
+From Windows CMD:
+
+```cmd
+mvn -q clean compile
+mvn -q exec:java -Dexec.mainClass=lk.ac.uom.campuspulse.CampusPulseMain
+```
+
+The integrated server prints the dashboard and API URLs. In two additional CMD
+windows, start sensor clients with:
+
+```cmd
+mvn -q exec:java -Dexec.mainClass=lk.ac.uom.campuspulse.udp.UdpSender -Dexec.args="localhost 6001 1000"
+mvn -q exec:java -Dexec.mainClass=lk.ac.uom.campuspulse.udp.UdpSender -Dexec.args="localhost 6001 1500"
+```
+
+The clients send real `SENSOR|ROOM|TEMP|VALUE|SEQUENCE` datagrams. Valid
+packets update `/api/rooms`; a temperature at or above 35 C creates a warning
+visible at `/api/alerts`. Occupancy is returned as `null` when the UDP packet
+does not contain occupancy data; the dashboard displays it as unavailable.
+
+The UDP receiver processes packets on the bounded concurrency pool and tracks
+sequence numbers independently per sender and room. Older packets from the
+same sender and room are ignored. Malformed packets are logged and do not
+terminate the listener.
+
+For multicast subscribers, use the existing commands in `docs/multicast.md`.
+On Windows, `SO_REUSEPORT` is optional. The receiver uses `SO_REUSEADDR` and
+falls back to the configured group membership when the operating system does
+not support explicit interface binding.
+
 ## Connecting the shared core state
 
 The current core package contains `core.Alert` and `core.AlertSeverity`, but does not yet expose a shared room-reading/state service. Therefore this module intentionally does not invent or couple to a nonexistent state API. Once the authoritative shared state service exists:

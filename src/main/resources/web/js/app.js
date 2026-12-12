@@ -484,7 +484,11 @@
         sorted.forEach(room => {
           const statusBadge = getStatusBadgeHtml(room.status);
           const tempColor = room.temperature >= 35.0 ? 'temp-critical' : (room.temperature >= 28.0 ? 'temp-warning' : 'temp-normal');
-          const occPct = room.capacity > 0 ? Math.min(100, Math.round((room.occupancy / room.capacity) * 100)) : 0;
+          const occupancyAvailable = Number.isFinite(room.occupancy) && Number.isFinite(room.capacity) && room.capacity > 0;
+          const occPct = occupancyAvailable ? Math.min(100, Math.round((room.occupancy / room.capacity) * 100)) : 0;
+          const occupancyText = occupancyAvailable
+            ? `${room.occupancy}/${room.capacity} (${occPct}%)`
+            : 'Unavailable';
 
           html += `
             <div style="background:var(--bg-card-subtle); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); padding:12px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
@@ -500,7 +504,7 @@
               <div style="display:flex; align-items:center; gap:16px;">
                 <div style="text-align:right;">
                   <div class="metric-num ${tempColor}" style="font-size:16px;">${room.temperature.toFixed(1)}°C</div>
-                  <div style="font-size:10.5px; color:var(--text-muted);">${room.occupancy}/${room.capacity} (${occPct}%)</div>
+                  <div style="font-size:10.5px; color:var(--text-muted);">Occupancy: ${occupancyText}</div>
                 </div>
                 <div>${statusBadge}</div>
               </div>
@@ -611,7 +615,10 @@
     filtered.forEach(room => {
       const statusClass = `status-${(room.status || 'normal').toLowerCase()}`;
       const tempColor = room.temperature >= 35.0 ? 'temp-critical' : (room.temperature >= 28.0 ? 'temp-warning' : 'temp-normal');
-      const occPct = room.capacity > 0 ? Math.min(100, Math.round((room.occupancy / room.capacity) * 100)) : 0;
+      const occupancyAvailable = Number.isFinite(room.occupancy) && Number.isFinite(room.capacity) && room.capacity > 0;
+      const occPct = occupancyAvailable ? Math.min(100, Math.round((room.occupancy / room.capacity) * 100)) : 0;
+      const occupancyText = occupancyAvailable ? `${room.occupancy} / ${room.capacity}` : 'Unavailable';
+      const occupancyPercentText = occupancyAvailable ? `${occPct}%` : 'N/A';
       const occFillClass = occPct >= 90 ? 'fill-critical' : (occPct >= 80 ? 'fill-warning' : '');
 
       cardsHtml += `
@@ -642,8 +649,8 @@
 
           <div class="occupancy-bar-wrapper">
             <div class="occupancy-labels">
-              <span>Occupancy: <strong>${room.occupancy} / ${room.capacity}</strong></span>
-              <span><strong>${occPct}%</strong></span>
+              <span>Occupancy: <strong>${occupancyText}</strong></span>
+              <span><strong>${occupancyPercentText}</strong></span>
             </div>
             <div class="progress-track" role="progressbar" aria-valuenow="${occPct}" aria-valuemin="0" aria-valuemax="100">
               <div class="progress-fill ${occFillClass}" style="width: ${occPct}%;"></div>

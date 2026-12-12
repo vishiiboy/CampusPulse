@@ -194,10 +194,26 @@ public final class MulticastAlertReceiver implements AutoCloseable {
         try {
             socket.setReuseAddress(true);
             socket.setOption(StandardSocketOptions.SO_REUSEADDR, true);
-            socket.setOption(StandardSocketOptions.SO_REUSEPORT, true);
+            if (socket.supportedOptions().contains(StandardSocketOptions.SO_REUSEPORT)) {
+                try {
+                    socket.setOption(StandardSocketOptions.SO_REUSEPORT, true);
+                } catch (UnsupportedOperationException ignored) {
+                    System.out.println("[multicast] SO_REUSEPORT is unavailable; using SO_REUSEADDR");
+                }
+            } else {
+                System.out.println("[multicast] SO_REUSEPORT is unsupported; using SO_REUSEADDR");
+            }
+            try {
+                socket.setNetworkInterface(settings.networkInterface());
+            } catch (SocketException | UnsupportedOperationException ex) {
+                if (!isOptionalInterfaceFailure(ex)) {
+                    throw ex;
+                }
+                System.out.println("[multicast] OS rejected explicit interface binding; "
+                        + "joinGroup will use the configured interface");
+            }
             socket.bind(new InetSocketAddress(settings.port()));
             socket.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, true);
-            socket.setOption(StandardSocketOptions.IP_MULTICAST_IF, settings.networkInterface());
             return socket;
         } catch (IOException | UnsupportedOperationException ex) {
             socket.close();
@@ -206,5 +222,11 @@ public final class MulticastAlertReceiver implements AutoCloseable {
             }
             throw new IOException("this system cannot share the multicast port", ex);
         }
+    }
+
+    private static boolean isOptionalInterfaceFailure(Exception exception) {
+        String message = exception.getMessage();
+        return message != null
+                && (message.contains("Invalid argument") || message.contains("not supported"));
     }
 }

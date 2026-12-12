@@ -31,7 +31,18 @@ public final class MulticastAlertPublisher implements AlertPublisher {
         this.socket = new MulticastSocket();
         socket.setOption(StandardSocketOptions.IP_MULTICAST_TTL, settings.ttl());
         socket.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, true);
-        socket.setOption(StandardSocketOptions.IP_MULTICAST_IF, settings.networkInterface());
+        try {
+            socket.setNetworkInterface(settings.networkInterface());
+        } catch (java.net.SocketException | UnsupportedOperationException ex) {
+            String message = ex.getMessage();
+            if (message == null
+                    || (!message.contains("Invalid argument") && !message.contains("not supported"))) {
+                socket.close();
+                throw ex;
+            }
+            System.out.println("[multicast] OS rejected explicit publisher interface binding; "
+                    + "using the default multicast interface");
+        }
         System.out.printf("[multicast] publisher ready group=%s ttl=%d interface=%s%n",
                 settings.endpoint(), settings.ttl(), settings.interfaceName());
     }

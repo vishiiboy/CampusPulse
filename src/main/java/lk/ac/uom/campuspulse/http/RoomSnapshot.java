@@ -6,11 +6,17 @@ import java.util.Objects;
 public record RoomSnapshot(
         String roomId,
         double temperature,
-        double occupancy,
+        Double occupancy,
         Status status,
         Instant lastUpdated,
         long sequence
 ) {
+    /** Backward-compatible constructor for providers that have occupancy data. */
+    public RoomSnapshot(String roomId, double temperature, double occupancy,
+                        Status status, Instant lastUpdated, long sequence) {
+        this(roomId, temperature, Double.valueOf(occupancy), status, lastUpdated, sequence);
+    }
+
     public RoomSnapshot {
         roomId = Objects.requireNonNull(roomId, "roomId");
         status = Objects.requireNonNull(status, "status");
@@ -21,7 +27,7 @@ public record RoomSnapshot(
         if (!Double.isFinite(temperature)) {
             throw new IllegalArgumentException("temperature must be finite");
         }
-        if (!Double.isFinite(occupancy) || occupancy < 0 || occupancy > 100) {
+        if (occupancy != null && (!Double.isFinite(occupancy) || occupancy < 0 || occupancy > 100)) {
             throw new IllegalArgumentException("occupancy must be between 0 and 100");
         }
         if (sequence < 0) {

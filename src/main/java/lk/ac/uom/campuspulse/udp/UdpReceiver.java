@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -90,6 +91,31 @@ public class UdpReceiver {
             ConcurrencyManager concurrencyManager,
             IntConsumer onBoundPort) {
 
+        runInternal(port, receiveTimeoutMs, validMessageHandler, null,
+                concurrencyManager, onBoundPort);
+    }
+
+    /** Variant that also exposes the sender endpoint to an integration layer. */
+    public static void run(
+            int port,
+            int receiveTimeoutMs,
+            Consumer<String> validMessageHandler,
+            BiConsumer<String, String> validMessageWithSenderHandler,
+            ConcurrencyManager concurrencyManager,
+            IntConsumer onBoundPort) {
+
+        runInternal(port, receiveTimeoutMs, validMessageHandler,
+                validMessageWithSenderHandler, concurrencyManager, onBoundPort);
+    }
+
+    private static void runInternal(
+            int port,
+            int receiveTimeoutMs,
+            Consumer<String> validMessageHandler,
+            BiConsumer<String, String> validMessageWithSenderHandler,
+            ConcurrencyManager concurrencyManager,
+            IntConsumer onBoundPort) {
+
         boolean ownsPool = (concurrencyManager == null);
         ConcurrencyManager pool = ownsPool
                 ? new ConcurrencyManager(DEFAULT_UDP_POOL_SIZE, DEFAULT_UDP_QUEUE_CAPACITY)
@@ -135,7 +161,8 @@ public class UdpReceiver {
                         + ":" + packet.getPort();
 
                 try {
-                    pool.submitTask(() -> handlePacket(payloadCopy, sender, validMessageHandler));
+                    pool.submitTask(() -> handlePacket(
+                            payloadCopy, sender, validMessageHandler, validMessageWithSenderHandler));
                 } catch (RejectedExecutionException rex) {
                     System.err.println("UDP packet rejected from " + sender
                             + " (worker pool busy or shutting down): " + rex.getMessage());
@@ -169,7 +196,8 @@ public class UdpReceiver {
     private static void handlePacket(
             byte[] payloadCopy,
             String sender,
-            Consumer<String> validMessageHandler) {
+            Consumer<String> validMessageHandler,
+            BiConsumer<String, String> validMessageWithSenderHandler) {
 
         String message = new String(payloadCopy, StandardCharsets.UTF_8);
         System.out.println("\nReceived from " + sender + ": " + message);
@@ -181,6 +209,15 @@ public class UdpReceiver {
                     validMessageHandler.accept(message);
                 } catch (RuntimeException callbackError) {
                     System.err.println("UDP message callback failed for " + sender
+                            + ": " + callbackError.getMessage());
+                    throw callbackError;
+                }
+            }
+            if (validMessageWithSenderHandler != null) {
+                try {
+                    validMessageWithSenderHandler.accept(message, sender);
+                } catch (RuntimeException callbackError) {
+                    System.err.println("UDP metadata callback failed for " + sender
                             + ": " + callbackError.getMessage());
                     throw callbackError;
                 }
